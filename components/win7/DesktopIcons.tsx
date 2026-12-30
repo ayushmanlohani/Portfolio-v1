@@ -99,8 +99,8 @@ function compareBy(mode: SortMode, order: readonly string[]): (a: string, b: str
  * from a screenshot of how he'd dragged them, with My Computer added at the
  * head of the first column the way real Windows leads with it.
  *
- * Two full columns, five rows each, no gaps: My Computer leads, then the bin,
- * Chrome and the six content folders fill in around them.
+ * Two full columns, six rows each, no gaps: My Computer leads, then the bin,
+ * Chrome, the content folders, and the games fill in around them.
  *
  *     c0          c1
  *   ┌───────────┬───────────┐
@@ -109,7 +109,7 @@ function compareBy(mode: SortMode, order: readonly string[]): (a: string, b: str
  * r2│ Chrome    │ Education │
  * r3│ Contact   │ Projects  │
  * r4│ Resume    │ Time Attack│
- * r5│ Ping Pong │           │
+ * r5│ Ping Pong │ Photography│
  *   └───────────┴───────────┘
  */
 const DEFAULT_LAYOUT: Layout = {
@@ -124,10 +124,39 @@ const DEFAULT_LAYOUT: Layout = {
   resume: { c: 0, r: 4 },
   racer: { c: 1, r: 4 },
   pingpong: { c: 0, r: 5 },
+  photography: { c: 1, r: 5 },
 };
 
 /** How many rows the arrangement above needs to fit. */
 const DEFAULT_ROWS = Math.max(...Object.values(DEFAULT_LAYOUT).map((cell) => cell.r)) + 1;
+
+/**
+ * Nearest free visible cell to `want` within `[0..cols-1, 0..rows-1]`,
+ * searching outwards in rings. Clamps safely if every visible cell is taken.
+ */
+function findFreeVisibleCell(want: Cell, taken: ReadonlySet<string>, cols: number, rows: number): Cell {
+  const clamped = {
+    c: clamp(want.c, 0, Math.max(0, cols - 1)),
+    r: clamp(want.r, 0, Math.max(0, rows - 1)),
+  };
+  const fits = (c: number, r: number) =>
+    c >= 0 && r >= 0 && c < cols && r < rows && !taken.has(`${c},${r}`);
+
+  if (fits(clamped.c, clamped.r)) return clamped;
+
+  for (let ring = 1; ring <= cols + rows; ring++) {
+    for (let dc = -ring; dc <= ring; dc++) {
+      for (let dr = -ring; dr <= ring; dr++) {
+        // Only the perimeter of this ring — the inside was already checked.
+        if (Math.max(Math.abs(dc), Math.abs(dr)) !== ring) continue;
+        const c = clamped.c + dc;
+        const r = clamped.r + dr;
+        if (fits(c, r)) return { c, r };
+      }
+    }
+  }
+  return clamped;
+}
 
 /**
  * Effective cell for every icon: an explicit position if the user has moved it,
@@ -154,7 +183,7 @@ function computeCells(moved: Layout, rows: number, items: readonly string[]): La
 
   // Every icon keeps its default slot whether or not it is currently on the
   // desktop, so deleting one does not shuffle the ones below it up a row.
-  // DEFAULT_LAYOUT only names the eight fixed items — a file Notepad just
+  // DEFAULT_LAYOUT only names the twelve fixed items — a file Notepad just
   // saved isn't in it, so it goes to `pending` like everything does when the
   // window's too short for the named arrangement.
   items.forEach((id) => {
@@ -211,9 +240,22 @@ export function DesktopIcons() {
   const commitRename = useInlineEdit((s) => s.commit);
   const cancelRename = useInlineEdit((s) => s.cancel);
   const [layout, setLayout] = useState<Layout>({});
+  // Locks the starting layout once after first measurement (or after Auto
+  // Arrange turns off) so growing the window (e.g. F11) never reshuffles icons.
+  const initializedRef = useRef(false);
+  const prevDeletedRef = useRef<readonly string[]>(deleted);
   // `measured` guards the default layout: laying icons out before the real
   // row count is known packs them into a single row instead of a column.
-  const [grid, setGrid] = useState({ w: 80, h: 92, cols: 1, rows: 1, measured: false });
+  const [grid, setGrid] = useState({
+    w: 80,
+    h: 92,
+    iconH: 92,
+    width: 0,
+    height: 0,
+    cols: 1,
+    rows: 1,
+    measured: false,
+  });
 
   const iconSize = useDesktopView((s) => s.iconSize);
   const autoArrange = useDesktopView((s) => s.autoArrange);
@@ -250,27 +292,50 @@ export function DesktopIcons() {
     const root = rootRef.current;
     if (!root) return;
 
-    const cs = getComputedStyle(root);
-    const w = parseFloat(cs.getPropertyValue("--cell-w")) || 80;
-    const h = parseFloat(cs.getPropertyValue("--cell-h")) || 92;
+    // Resolve `--cell-w` / `--cell-h` via layout rather than `parseFloat`:
+    // CSS values are `calc(... * var(--px))`, which `getPropertyValue` returns
+    // verbatim as a `calc(...)` string that `parseFloat` turns into `NaN`.
+    const probe = document.createElement("div");
+    probe.style.position = "absolute";
+    probe.style.visibility = "hidden";
+    probe.style.pointerEvents = "none";
+    probe.style.width = "var(--cell-w)";
+    probe.style.height = "var(--cell-h)";
+    root.appendChild(probe);
+    const probeRect = probe.getBoundingClientRect();
+    probe.remove();
+
+    const w = probeRect.width || 80;
+    const h = probeRect.height || 92;
     const box = root.getBoundingClientRect();
     if (box.width === 0 || box.height === 0) return;
 
-    // The last row only needs room for the ICON, not for a whole cell — a cell
-    // is taller than the icon it holds. Counting whole cells silently threw
-    // away a usable row of desktop that still looked free.
-    const iconH = root.querySelector(".desktop-icon")?.getBoundingClientRect().height ?? h;
-
-    // Keep the original 80×92 distance for every row, but open the last
-    // visual strip: +1 row beyond the strict fit so the bottom gap becomes a
-    // real snap target instead of a dead zone that snaps back (the screenshot).
-    setGrid({
-      w,
-      h,
-      cols: Math.max(1, Math.floor((box.width - w) / w) + 1),
-      rows: Math.max(1, Math.floor((box.height - iconH) / h) + 2),
-      measured: true,
+    // The last row only needs room for the tallest rendered icon (2-line labels
+    // like "My Computer" are taller than 1-line labels), not a whole cell.
+    // Falls back to `h` before any icon is rendered or measurable.
+    const iconEls = root.querySelectorAll(".desktop-icon");
+    let iconH = 0;
+    iconEls.forEach((el) => {
+      const eh = el.getBoundingClientRect().height;
+      if (eh > iconH) iconH = eh;
     });
+    if (iconH === 0) iconH = h;
+
+    const cols = Math.max(1, Math.floor((box.width - w) / w) + 1);
+    const rows = Math.max(1, Math.floor((box.height - iconH) / h) + 1);
+
+    setGrid((prev) =>
+      prev.measured &&
+      prev.w === w &&
+      prev.h === h &&
+      prev.iconH === iconH &&
+      prev.width === box.width &&
+      prev.height === box.height &&
+      prev.cols === cols &&
+      prev.rows === rows
+        ? prev
+        : { w, h, iconH, width: box.width, height: box.height, cols, rows, measured: true },
+    );
   }, []);
 
   useLayoutEffect(() => {
@@ -289,12 +354,116 @@ export function DesktopIcons() {
     measure();
   }, [iconSize, measure]);
 
-  // Auto Arrange means there is no custom layout any more — every icon goes
-  // back to its default slot the instant it's switched on, same as real
-  // Windows snapping the desktop back into order.
-  useEffect(() => {
-    if (autoArrange) setLayout({});
+  // Auto Arrange means there is no custom layout any more — every icon fits
+  // live to the current screen while it's on. Turning it back off lets the
+  // effect below immediately freeze the current screen-fit positions.
+  useLayoutEffect(() => {
+    if (autoArrange) {
+      initializedRef.current = false;
+      setLayout({});
+    }
   }, [autoArrange]);
+
+  // Freeze initial layout once after measurement, then rescue only out-of-bounds
+  // icons (or just-restored Recycle Bin items that collide / fall out of bounds)
+  // when the viewport shrinks or icon size changes. Growing never moves icons.
+  useLayoutEffect(() => {
+    const prevDeleted = prevDeletedRef.current;
+    prevDeletedRef.current = deleted;
+    if (!grid.measured || autoArrange) return;
+
+    const justRestored = new Set(prevDeleted.filter((id) => !deleted.includes(id)));
+    const onDesktopNow = items.filter((id) => !deleted.includes(id));
+
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      const initial = computeCells({}, grid.rows, items);
+      const next: Layout = { ...initial };
+
+      const oob = onDesktopNow.filter((id) => {
+        const cell = next[id];
+        return !cell || cell.c < 0 || cell.r < 0 || cell.c >= grid.cols || cell.r >= grid.rows;
+      });
+      if (oob.length > 0) {
+        const oobSet = new Set(oob);
+        const taken = new Set<string>();
+        for (const id of onDesktopNow) {
+          if (oobSet.has(id)) continue;
+          const cell = next[id];
+          if (cell) taken.add(`${cell.c},${cell.r}`);
+        }
+        for (const id of oob) {
+          const cell = findFreeVisibleCell(next[id] ?? { c: 0, r: 0 }, taken, grid.cols, grid.rows);
+          next[id] = cell;
+          taken.add(`${cell.c},${cell.r}`);
+        }
+      }
+
+      setLayout(next);
+      return;
+    }
+
+    const needsRescue = onDesktopNow.some((id) => {
+      if (!alignToGrid && freePos[id]) return false;
+      if (!layout[id] && !DEFAULT_LAYOUT[id]) return false;
+      if (justRestored.has(id)) return true;
+      const cell = layout[id];
+      return !cell || cell.c < 0 || cell.r < 0 || cell.c >= grid.cols || cell.r >= grid.rows;
+    });
+    if (!needsRescue) return;
+
+    setLayout((moved) => {
+      let changed = false;
+      const next = { ...moved };
+      const taken = new Set<string>();
+      const toMove: string[] = [];
+
+      for (const id of onDesktopNow) {
+        if (!alignToGrid && freePos[id]) continue;
+        if (!moved[id] && !DEFAULT_LAYOUT[id]) continue;
+        const cell = moved[id];
+        const oob = !cell || cell.c < 0 || cell.r < 0 || cell.c >= grid.cols || cell.r >= grid.rows;
+        if (oob || justRestored.has(id)) {
+          toMove.push(id);
+        } else {
+          taken.add(`${cell.c},${cell.r}`);
+        }
+      }
+
+      for (const id of toMove) {
+        const current = moved[id];
+        const want = current ?? DEFAULT_LAYOUT[id] ?? { c: 0, r: 0 };
+        const target = findFreeVisibleCell(want, taken, grid.cols, grid.rows);
+        if (!current || current.c !== target.c || current.r !== target.r) {
+          next[id] = target;
+          changed = true;
+        }
+        taken.add(`${target.c},${target.r}`);
+      }
+
+      return changed ? next : moved;
+    });
+  }, [grid.measured, grid.cols, grid.rows, autoArrange, alignToGrid, deleted, items, layout, freePos]);
+
+  // Shrink rescue for freeform mode: clamp any freePos entry back inside the
+  // visible desktop bounds so icons cannot slide behind the taskbar or off-screen.
+  useLayoutEffect(() => {
+    if (!grid.measured || autoArrange || alignToGrid) return;
+    const maxX = Math.max(0, grid.width - grid.w);
+    const maxY = Math.max(0, grid.height - grid.iconH);
+
+    setFreePos((prev) => {
+      let changed = false;
+      const next: Record<string, { x: number; y: number }> = {};
+      for (const [id, pos] of Object.entries(prev)) {
+        const x = clamp(pos.x, 0, maxX);
+        const y = clamp(pos.y, 0, maxY);
+        if (x !== pos.x || y !== pos.y) changed = true;
+        next[id] = { x, y };
+      }
+      return changed ? next : prev;
+    });
+  }, [grid.measured, grid.width, grid.height, grid.w, grid.iconH, autoArrange, alignToGrid]);
 
   // A New Folder (or a file Notepad just saved) isn't in DEFAULT_LAYOUT, so
   // `computeCells` gives it the first free cell through its fallback scan —
@@ -305,7 +474,7 @@ export function DesktopIcons() {
   // `layout` the moment it appears, exactly as if the user had dragged it
   // there themselves — after which it only moves if they actually drag it.
   useEffect(() => {
-    if (!grid.measured || autoArrange) return;
+    if (!grid.measured || autoArrange || !initializedRef.current) return;
     const unpinned = items.filter((id) => !layout[id] && !DEFAULT_LAYOUT[id]);
     if (unpinned.length === 0) return;
 
@@ -426,24 +595,7 @@ export function DesktopIcons() {
           .filter(([id]) => !ignore.has(id))
           .map(([, cell]) => `${cell.c},${cell.r}`),
       );
-
-      const fits = (c: number, r: number) =>
-        c >= 0 && r >= 0 && c < grid.cols && r < grid.rows && !taken.has(`${c},${r}`);
-
-      if (fits(want.c, want.r)) return want;
-
-      for (let ring = 1; ring <= grid.cols + grid.rows; ring++) {
-        for (let dc = -ring; dc <= ring; dc++) {
-          for (let dr = -ring; dr <= ring; dr++) {
-            // Only the perimeter of this ring — the inside was already checked.
-            if (Math.max(Math.abs(dc), Math.abs(dr)) !== ring) continue;
-            const c = want.c + dc;
-            const r = want.r + dr;
-            if (fits(c, r)) return { c, r };
-          }
-        }
-      }
-      return want;
+      return findFreeVisibleCell(want, taken, grid.cols, grid.rows);
     },
     [grid.cols, grid.rows],
   );
@@ -540,7 +692,7 @@ export function DesktopIcons() {
   const dropFree = (d: { id: string; ids: string[] }, dx: number, dy: number) => {
     const box = rootRef.current?.getBoundingClientRect();
     const maxX = box ? Math.max(0, box.width - grid.w) : Infinity;
-    const maxY = box ? Math.max(0, box.height - grid.h) : Infinity;
+    const maxY = box ? Math.max(0, box.height - grid.iconH) : Infinity;
     const cellsNow = computeCells(layout, grid.rows, items);
     const clampToDesktop = (p: { x: number; y: number }) => ({
       x: clamp(p.x + dx, 0, maxX),
